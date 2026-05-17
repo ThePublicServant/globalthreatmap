@@ -98,15 +98,18 @@ export function useEvents(options: UseEventsOptions = {}) {
     fetchEvents();
   }, [fetchEvents]);
 
-  // Auto-refresh - only if authenticated
+  // Auto-refresh - always run in self-hosted mode, or when authenticated in valyu mode.
+  // Polls every 30s when events are empty (server still building cache), else uses refreshInterval.
   useEffect(() => {
     if (intervalRef.current) {
       clearInterval(intervalRef.current);
       intervalRef.current = null;
     }
 
-    if (autoRefresh && isAuthenticated) {
-      intervalRef.current = setInterval(fetchEvents, refreshInterval);
+    const shouldAutoRefresh = autoRefresh && (APP_MODE === "self-hosted" || isAuthenticated);
+    if (shouldAutoRefresh) {
+      const interval = events.length === 0 ? 30_000 : refreshInterval;
+      intervalRef.current = setInterval(fetchEvents, interval);
     }
 
     return () => {
@@ -114,7 +117,7 @@ export function useEvents(options: UseEventsOptions = {}) {
         clearInterval(intervalRef.current);
       }
     };
-  }, [autoRefresh, refreshInterval, isAuthenticated, fetchEvents]);
+  }, [autoRefresh, refreshInterval, isAuthenticated, fetchEvents, events.length]);
 
   useEffect(() => {
     if (isAuthenticated) {

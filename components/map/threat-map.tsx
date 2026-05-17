@@ -11,7 +11,7 @@ import Map, {
   type MapRef,
   type MapMouseEvent,
   type LayerProps,
-} from "react-map-gl/mapbox";
+} from "react-map-gl/maplibre";
 import { useMapStore } from "@/stores/map-store";
 import { useEventsStore } from "@/stores/events-store";
 import { useAuthStore } from "@/stores/auth-store";
@@ -21,8 +21,6 @@ import { CountryConflictsModal } from "./country-conflicts-modal";
 import { SignInModal } from "@/components/auth/sign-in-modal";
 
 const APP_MODE = process.env.NEXT_PUBLIC_APP_MODE || "self-hosted";
-
-const MAPBOX_TOKEN = process.env.NEXT_PUBLIC_MAPBOX_TOKEN;
 
 const clusterLayer: LayerProps = {
   id: "clusters",
@@ -55,7 +53,7 @@ const clusterCountLayer: LayerProps = {
   filter: ["has", "point_count"],
   layout: {
     "text-field": ["get", "point_count_abbreviated"],
-    "text-font": ["DIN Pro Medium", "Arial Unicode MS Bold"],
+    "text-font": ["Noto Sans Regular", "Noto Sans Bold"],
     "text-size": 11,
   },
   paint: {
@@ -177,7 +175,7 @@ const entityLocationLabelLayer: LayerProps = {
   type: "symbol",
   layout: {
     "text-field": ["get", "placeName"],
-    "text-font": ["DIN Pro Medium", "Arial Unicode MS Bold"],
+    "text-font": ["Noto Sans Regular", "Noto Sans Bold"],
     "text-size": 12,
     "text-offset": [0, 1.5],
     "text-anchor": "top",
@@ -203,7 +201,7 @@ const militaryBaseLayer: LayerProps = {
     "icon-size": 1.5,
     "icon-allow-overlap": true,
     "text-field": ["get", "baseName"],
-    "text-font": ["DIN Pro Medium", "Arial Unicode MS Bold"],
+    "text-font": ["Noto Sans Regular", "Noto Sans Bold"],
     "text-size": 10,
     "text-offset": [0, 1.5],
     "text-anchor": "top",
@@ -258,7 +256,7 @@ const militaryBaseLabelLayer: LayerProps = {
   type: "symbol",
   layout: {
     "text-field": ["get", "baseName"],
-    "text-font": ["DIN Pro Medium", "Arial Unicode MS Bold"],
+    "text-font": ["Noto Sans Regular", "Noto Sans Bold"],
     "text-size": 10,
     "text-offset": [0, 1.2],
     "text-anchor": "top",
@@ -314,7 +312,7 @@ const militaryFlightLayer: LayerProps = {
     "icon-allow-overlap": true,
     "icon-ignore-placement": true,
     "text-field": ["get", "callsign"],
-    "text-font": ["DIN Pro Medium", "Arial Unicode MS Bold"],
+    "text-font": ["Noto Sans Regular", "Noto Sans Bold"],
     "text-size": 10,
     "text-offset": [0, 1.8],
     "text-anchor": "top",
@@ -433,13 +431,56 @@ const earthquakeLabelLayer: LayerProps = {
   type: "symbol",
   layout: {
     "text-field": ["concat", "M", ["to-string", ["get", "magnitude"]]],
-    "text-font": ["DIN Pro Medium", "Arial Unicode MS Bold"],
+    "text-font": ["Noto Sans Regular", "Noto Sans Bold"],
     "text-size": 10,
     "text-offset": [0, 1.5],
     "text-anchor": "top",
   },
   paint: {
     "text-color": "#fbbf24",
+    "text-halo-color": "#0c1222",
+    "text-halo-width": 1.5,
+  },
+};
+
+// Naval vessel circle layer — color by vessel type
+const navalVesselLayer: LayerProps = {
+  id: "naval-vessels",
+  type: "circle",
+  paint: {
+    "circle-color": [
+      "case",
+      ["==", ["get", "shipType"], 35], "#ef4444",      // warship: red
+      ["all", [">=", ["get", "shipType"], 80], ["<=", ["get", "shipType"], 89]], "#0d9488", // tanker: teal
+      ["all", [">=", ["get", "shipType"], 70], ["<=", ["get", "shipType"], 79]], "#3b82f6", // cargo: blue
+      "#94a3b8",                                         // other: gray
+    ],
+    "circle-radius": [
+      "interpolate", ["linear"], ["zoom"],
+      3, 4,
+      6, 6,
+      10, 10,
+    ],
+    "circle-stroke-width": 2,
+    "circle-stroke-color": "#0c1222",
+    "circle-opacity": 0.9,
+  },
+};
+
+const navalVesselLabelLayer: LayerProps = {
+  id: "naval-vessel-labels",
+  type: "symbol",
+  minzoom: 6,
+  layout: {
+    "text-field": ["get", "name"],
+    "text-font": ["Noto Sans Regular", "Noto Sans Bold"],
+    "text-size": 10,
+    "text-offset": [0, 1.4],
+    "text-anchor": "top",
+    "text-optional": true,
+  },
+  paint: {
+    "text-color": "#67e8f9",
     "text-halo-color": "#0c1222",
     "text-halo-width": 1.5,
   },
@@ -461,7 +502,7 @@ const nuclearFacilitiesLayer: LayerProps = {
     ],
     "icon-allow-overlap": true,
     "text-field": ["get", "name"],
-    "text-font": ["DIN Pro Medium", "Arial Unicode MS Bold"],
+    "text-font": ["Noto Sans Regular", "Noto Sans Bold"],
     "text-size": 10,
     "text-offset": [0, 1.8],
     "text-anchor": "top",
@@ -613,6 +654,12 @@ export function ThreatMap() {
     nuclearFacilities,
     setNuclearFacilities,
     setNuclearFacilitiesLoading,
+    showNavalVessels,
+    navalVessels,
+    setNavalVessels,
+    setNavalVesselsLoading,
+    flightFilter,
+    vesselFilter,
   } = useMapStore();
   const { filteredEvents, selectedEvent, selectEvent } = useEventsStore();
   const { isAuthenticated } = useAuthStore();
@@ -644,6 +691,18 @@ export function ThreatMap() {
   } | null>(null);
   const [selectedEarthquake, setSelectedEarthquake] = useState<SelectedEarthquake | null>(null);
   const [selectedNuclearFacility, setSelectedNuclearFacility] = useState<SelectedNuclearFacility | null>(null);
+  const [selectedVessel, setSelectedVessel] = useState<{
+    longitude: number;
+    latitude: number;
+    mmsi: string;
+    name: string;
+    shipType: number;
+    shipTypeName: string;
+    speed: number;
+    heading: number;
+    status: number;
+    region: string;
+  } | null>(null);
   const [eventPopupCoords, setEventPopupCoords] = useState<{ longitude: number; latitude: number } | null>(null);
   const [selectedCountry, setSelectedCountry] = useState<string | null>(null);
   const [selectedCountryCode, setSelectedCountryCode] = useState<string | null>(null);
@@ -756,6 +815,28 @@ export function ThreatMap() {
 
     fetchNuclearFacilities();
   }, [setNuclearFacilities, setNuclearFacilitiesLoading]);
+
+  // Fetch naval vessels on mount + poll every 10min
+  useEffect(() => {
+    const fetchNavalVessels = async () => {
+      setNavalVesselsLoading(true);
+      try {
+        const response = await fetch("/api/naval-vessels");
+        const data = await response.json();
+        if (data.vessels) {
+          setNavalVessels(data.vessels);
+        }
+      } catch (error) {
+        console.error("Error fetching naval vessels:", error);
+      } finally {
+        setNavalVesselsLoading(false);
+      }
+    };
+
+    fetchNavalVessels();
+    const interval = setInterval(fetchNavalVessels, 10 * 60 * 1000);
+    return () => clearInterval(interval);
+  }, [setNavalVessels, setNavalVesselsLoading]);
 
   // Recalculate day/night terminator every 5 minutes
   useEffect(() => {
@@ -1075,7 +1156,10 @@ export function ThreatMap() {
   const militaryFlightsData = useMemo(
     () => ({
       type: "FeatureCollection" as const,
-      features: militaryFlights.map((flight) => ({
+      features: (flightFilter === "confirmed"
+        ? militaryFlights.filter((f) => f.confidence === "high" || f.confidence === "medium")
+        : militaryFlights
+      ).map((flight) => ({
         type: "Feature" as const,
         properties: {
           id: flight.icao24,
@@ -1096,7 +1180,7 @@ export function ThreatMap() {
         },
       })),
     }),
-    [militaryFlights]
+    [militaryFlights, flightFilter]
   );
 
   const earthquakesData = useMemo(
@@ -1144,6 +1228,39 @@ export function ThreatMap() {
     [nuclearFacilities]
   );
 
+  const navalVesselsData = useMemo(
+    () => ({
+      type: "FeatureCollection" as const,
+      features: (vesselFilter === "warships"
+        ? navalVessels.filter(
+            (v) =>
+              v.shipTypeName === "Military" ||
+              /\b(HMS|USS|HMAS|INS|CNS|PNS|RFS|RNS|HNLMS|FNS|BNS|KRI|TCG|ROS)\b/.test(
+                v.name.toUpperCase()
+              )
+          )
+        : navalVessels
+      ).map((vessel) => ({
+        type: "Feature" as const,
+        properties: {
+          mmsi: vessel.mmsi,
+          name: vessel.name,
+          shipType: vessel.shipType,
+          shipTypeName: vessel.shipTypeName,
+          speed: vessel.speed,
+          heading: vessel.heading,
+          status: vessel.status,
+          region: vessel.region,
+        },
+        geometry: {
+          type: "Point" as const,
+          coordinates: [vessel.longitude, vessel.latitude],
+        },
+      })),
+    }),
+    [navalVessels, vesselFilter]
+  );
+
   const nightOverlayData = useMemo(
     () => ({
       type: "FeatureCollection" as const,
@@ -1161,9 +1278,9 @@ export function ThreatMap() {
 
         if (layerId === "clusters" && mapRef.current) {
           const clusterId = feature.properties?.cluster_id;
-          const source = mapRef.current.getSource("events") as mapboxgl.GeoJSONSource;
+          const source = mapRef.current.getSource("events") as any;
 
-          source.getClusterExpansionZoom(clusterId, (err, zoom) => {
+          source.getClusterExpansionZoom(clusterId, (err: Error | null, zoom: number | null) => {
             if (err) return;
 
             mapRef.current?.easeTo({
@@ -1296,6 +1413,28 @@ export function ThreatMap() {
           setSelectedFlight(null);
           setSelectedEarthquake(null);
           return;
+        } else if (layerId === "naval-vessels") {
+          const coords = (feature.geometry as GeoJSON.Point).coordinates;
+          setSelectedVessel({
+            longitude: coords[0],
+            latitude: coords[1],
+            mmsi: feature.properties?.mmsi || "",
+            name: feature.properties?.name || "Unknown Vessel",
+            shipType: feature.properties?.shipType || 0,
+            shipTypeName: feature.properties?.shipTypeName || "Unknown",
+            speed: feature.properties?.speed || 0,
+            heading: feature.properties?.heading || 0,
+            status: feature.properties?.status || 0,
+            region: feature.properties?.region || "Unknown",
+          });
+          selectEvent(null);
+          setSelectedEntityLocation(null);
+          setSelectedMilitaryBase(null);
+          setSelectedFire(null);
+          setSelectedFlight(null);
+          setSelectedEarthquake(null);
+          setSelectedNuclearFacility(null);
+          return;
         }
       }
 
@@ -1307,22 +1446,22 @@ export function ThreatMap() {
       setSelectedFlight(null);
       setSelectedEarthquake(null);
       setSelectedNuclearFacility(null);
+      setSelectedVessel(null);
 
       const { lng, lat } = event.lngLat;
 
       try {
+        // Nominatim reverse geocoding — free, no key, OpenStreetMap data
         const response = await fetch(
-          `https://api.mapbox.com/geocoding/v5/mapbox.places/${lng},${lat}.json?types=country&access_token=${MAPBOX_TOKEN}`
+          `https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lng}&format=json&zoom=3&accept-language=en`,
+          { headers: { "User-Agent": "GlobalThreatMap/2.0" } }
         );
         const data = await response.json();
 
-        if (data.features && data.features.length > 0) {
-          const countryFeature = data.features[0];
-          const countryName = countryFeature.place_name;
-          // Get ISO 3166-1 alpha-2 country code from short_code property
-          const countryCode = countryFeature.properties?.short_code?.toUpperCase() || null;
+        if (data.address?.country) {
+          const countryName = data.address.country;
+          const countryCode = (data.address.country_code || "").toUpperCase() || null;
 
-          // Always require sign-in for country clicks (answers about a place)
           if (requiresAuth && !isAuthenticated) {
             setShowSignInModal(true);
             return;
@@ -1351,29 +1490,13 @@ export function ThreatMap() {
     }
   }, []);
 
-  if (!MAPBOX_TOKEN) {
-    return (
-      <div className="flex h-full w-full items-center justify-center bg-card">
-        <div className="text-center">
-          <p className="text-lg font-semibold text-foreground">
-            Mapbox Token Required
-          </p>
-          <p className="text-sm text-muted-foreground">
-            Please add NEXT_PUBLIC_MAPBOX_TOKEN to your .env.local file
-          </p>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <Map
       ref={mapRef}
       {...viewport}
       onMove={(evt) => setViewport(evt.viewState)}
       onLoad={handleMapLoad}
-      mapStyle="mapbox://styles/mapbox/dark-v11"
-      mapboxAccessToken={MAPBOX_TOKEN}
+      mapStyle="https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
       interactiveLayerIds={[
         ...(showClusters ? ["clusters"] : []),
         "unclustered-point",
@@ -1383,6 +1506,7 @@ export function ThreatMap() {
         ...(showMilitaryFlights ? ["military-flights"] : []),
         ...(showEarthquakes ? ["earthquakes"] : []),
         ...(showNuclearFacilities ? ["nuclear-facilities"] : []),
+        ...(showNavalVessels ? ["naval-vessels"] : []),
       ]}
       onClick={handleMapClick}
       onMouseEnter={handleMouseEnter}
@@ -1401,50 +1525,9 @@ export function ThreatMap() {
           paint={{
             "fill-color": "rgba(0,0,0,0.25)",
           }}
-          beforeId="waterway-label"
         />
       </Source>
 
-      {/* Country highlight layer */}
-      {selectedCountryCode && (
-        <Source
-          id="country-boundaries"
-          type="vector"
-          url="mapbox://mapbox.country-boundaries-v1"
-        >
-          <Layer
-            id="country-highlight"
-            type="fill"
-            source-layer="country_boundaries"
-            filter={[
-              "all",
-              ["==", ["get", "iso_3166_1"], selectedCountryCode],
-              ["==", ["get", "worldview"], "all"],
-            ]}
-            paint={{
-              "fill-color": "#ef4444",
-              "fill-opacity": blinkOpacity,
-            }}
-            beforeId="waterway-label"
-          />
-          <Layer
-            id="country-highlight-outline"
-            type="line"
-            source-layer="country_boundaries"
-            filter={[
-              "all",
-              ["==", ["get", "iso_3166_1"], selectedCountryCode],
-              ["==", ["get", "worldview"], "all"],
-            ]}
-            paint={{
-              "line-color": "#ef4444",
-              "line-width": 2,
-              "line-opacity": 0.8,
-            }}
-            beforeId="waterway-label"
-          />
-        </Source>
-      )}
 
       <Source
         id="events"
@@ -1507,6 +1590,14 @@ export function ThreatMap() {
       {showNuclearFacilities && nuclearFacilities.length > 0 && (
         <Source id="nuclear-facilities" type="geojson" data={nuclearFacilitiesData}>
           <Layer {...nuclearFacilitiesLayer} />
+        </Source>
+      )}
+
+      {/* Naval Vessels Layer (AIS) */}
+      {showNavalVessels && navalVessels.length > 0 && (
+        <Source id="naval-vessels" type="geojson" data={navalVesselsData}>
+          <Layer {...navalVesselLayer} />
+          <Layer {...navalVesselLabelLayer} />
         </Source>
       )}
 
@@ -1754,12 +1845,18 @@ export function ThreatMap() {
                 <h3 className="text-sm font-bold text-foreground font-mono">
                   {selectedFlight.callsign}
                 </h3>
-                <span className={`text-xs ${
+                <span className={`text-xs font-semibold ${
                   selectedFlight.confidence === "high" ? "text-sky-400" :
                   selectedFlight.confidence === "medium" ? "text-yellow-400" : "text-slate-400"
                 }`}>
-                  {selectedFlight.aircraftType !== "unknown" ? selectedFlight.aircraftType.toUpperCase() : "Military"} - {selectedFlight.originCountry}
+                  {selectedFlight.confidence === "high"
+                    ? "CONFIRMED MILITARY"
+                    : selectedFlight.confidence === "medium"
+                    ? "PROBABLE MILITARY"
+                    : "POSSIBLE / TRACKED"}
+                  {selectedFlight.aircraftType !== "unknown" && ` · ${selectedFlight.aircraftType.toUpperCase()}`}
                 </span>
+                <span className="text-xs text-muted-foreground">{selectedFlight.originCountry}</span>
               </div>
             </div>
             <div className="space-y-1 text-xs text-muted-foreground">
@@ -1954,6 +2051,79 @@ export function ThreatMap() {
               )}
               <div className="text-[10px] text-muted-foreground/70">
                 Nuclear threat monitoring
+              </div>
+            </div>
+          </div>
+        </Popup>
+      )}
+
+      {/* Naval Vessel Popup */}
+      {selectedVessel && (
+        <Popup
+          longitude={selectedVessel.longitude}
+          latitude={selectedVessel.latitude}
+          anchor="bottom"
+          onClose={() => setSelectedVessel(null)}
+          closeButton={true}
+          closeOnClick={false}
+          className="threat-popup"
+        >
+          <div className="min-w-[260px] overflow-hidden rounded-lg">
+            <div className={`px-3 py-2 border-b ${
+              selectedVessel.shipType === 35
+                ? "bg-red-500/20 border-red-500/30"
+                : selectedVessel.shipType >= 80 && selectedVessel.shipType <= 89
+                ? "bg-cyan-500/20 border-cyan-500/30"
+                : "bg-blue-500/20 border-blue-500/30"
+            }`}>
+              <div className="flex items-center gap-2">
+                <div className={`flex h-8 w-8 items-center justify-center rounded-full ${
+                  selectedVessel.shipType === 35
+                    ? "bg-red-500/30"
+                    : selectedVessel.shipType >= 80 && selectedVessel.shipType <= 89
+                    ? "bg-cyan-500/30"
+                    : "bg-blue-500/30"
+                }`}>
+                  <svg className={`h-4 w-4 ${
+                    selectedVessel.shipType === 35 ? "text-red-400" :
+                    selectedVessel.shipType >= 80 && selectedVessel.shipType <= 89 ? "text-cyan-400" : "text-blue-400"
+                  }`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3L4 10h2v7h4v-4h4v4h4v-7h2L12 3z" />
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 20c3 0 6-1 9-1s6 1 9 1" />
+                  </svg>
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-foreground font-mono">{selectedVessel.name}</h3>
+                  <span className={`text-xs ${
+                    selectedVessel.shipType === 35 ? "text-red-400" :
+                    selectedVessel.shipType >= 80 && selectedVessel.shipType <= 89 ? "text-cyan-400" : "text-blue-400"
+                  }`}>{selectedVessel.shipTypeName}</span>
+                </div>
+              </div>
+            </div>
+            <div className="p-3 space-y-2">
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <div className="rounded-md bg-muted/30 p-2">
+                  <div className="text-muted-foreground">Speed</div>
+                  <div className="font-semibold text-foreground">{selectedVessel.speed} kts</div>
+                </div>
+                <div className="rounded-md bg-muted/30 p-2">
+                  <div className="text-muted-foreground">Heading</div>
+                  <div className="font-semibold text-foreground">{Math.round(selectedVessel.heading)}&deg;</div>
+                </div>
+              </div>
+              <div className="space-y-1 text-xs text-muted-foreground">
+                <div className="flex justify-between">
+                  <span>Region</span>
+                  <span className="font-medium text-foreground">{selectedVessel.region}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span>MMSI</span>
+                  <span className="font-medium text-foreground font-mono">{selectedVessel.mmsi}</span>
+                </div>
+              </div>
+              <div className="text-[10px] text-muted-foreground/70">
+                AIS via aisstream.io — conflict zone tracking
               </div>
             </div>
           </div>

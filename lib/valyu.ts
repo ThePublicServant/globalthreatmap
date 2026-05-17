@@ -1,240 +1,195 @@
-import { Valyu } from "valyu-js";
+/**
+ * Free intelligence data layer.
+ * Replaces valyu-js with: GDELT (news events), Wikipedia REST API (entities/conflicts),
+ * and optionally Groq LLM (synthesis). No paid API keys required for core features.
+ * Optional: set GROQ_API_KEY for richer AI-synthesized summaries (free at console.groq.com).
+ */
 
-let valyuInstance: Valyu | null = null;
+// ============================================================
+// GDELT API — free global news indexing (no key required)
+// https://blog.gdeltproject.org/gdelt-doc-2-0-api-debuts/
+// ============================================================
 
-const OAUTH_PROXY_URL =
-  process.env.VALYU_OAUTH_PROXY_URL ||
-  `${process.env.VALYU_APP_URL || "https://platform.valyu.ai"}/api/oauth/proxy`;
-
-function getValyuClient(): Valyu {
-  if (!valyuInstance) {
-    const apiKey = process.env.VALYU_API_KEY;
-    if (!apiKey) {
-      throw new Error("VALYU_API_KEY environment variable is not set");
-    }
-    valyuInstance = new Valyu(apiKey);
-  }
-  return valyuInstance;
+interface GdeltArticle {
+  url: string;
+  title: string;
+  seendate: string; // e.g. "20260516T120000Z"
+  domain: string;
+  language: string;
+  sourcecountry: string;
 }
 
-interface ProxyResult {
-  success: boolean;
-  data?: any;
-  error?: string;
-  requiresReauth?: boolean;
-  requiresCredits?: boolean;
-}
-
-// Helper to check if an error message indicates a credit problem
-function isCreditErrorMessage(message: string): boolean {
-  const lowerMsg = message.toLowerCase();
-  return (
-    lowerMsg.includes("insufficient credits") ||
-    lowerMsg.includes("credit limit exceeded") ||
-    lowerMsg.includes("no credits available") ||
-    message.includes("402")
-  );
-}
-
-// Custom error class for credit errors
-export class CreditError extends Error {
-  constructor(message = "Insufficient credits") {
-    super(message);
-    this.name = "CreditError";
-  }
-}
-
-async function callViaProxy(
-  path: string,
-  body: any,
-  accessToken: string
-): Promise<ProxyResult> {
+async function fetchGdeltArticles(query: string, maxRecords = 20): Promise<GdeltArticle[]> {
+  const encodedQuery = encodeURIComponent(query);
+  const url = `https://api.gdeltproject.org/api/v2/doc/doc?query=${encodedQuery}&mode=ArtList&maxrecords=${maxRecords}&format=json&timespan=7d`;
   try {
-    const response = await fetch(OAUTH_PROXY_URL, {
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) return [];
+    const text = await res.text();
+    if (!text.startsWith("{") && !text.startsWith("[")) return [];
+    const data = JSON.parse(text);
+    return (data.articles as GdeltArticle[]) || [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Batch-translate non-English titles to English using Groq.
+ * Sends up to 20 titles in a single API call for efficiency.
+ * Falls back to original title if Groq is unavailable or fails.
+ */
+export async function translateTitlesToEnglish(
+  items: Array<{ title: string; language: string }>
+): Promise<string[]> {
+  const key = process.env.GROQ_API_KEY;
+  if (!key) return items.map((i) => i.title);
+
+  // Build a numbered list prompt
+  const numbered = items.map((item, idx) => `${idx + 1}. [${item.language}] ${item.title}`).join("\n");
+
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ path, method: "POST", body }),
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "llama-3.3-70b-versatile",
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are a translator. Translate each numbered news headline to English. " +
+              "Return ONLY the translated headlines as a numbered list, one per line, in the exact same order. " +
+              "Do not add explanations or extra text. Preserve proper nouns like country and city names.",
+          },
+          { role: "user", content: numbered },
+        ],
+        max_tokens: 1024,
+        temperature: 0,
+      }),
     });
 
-    if (!response.ok) {
-      if (response.status === 401 || response.status === 403) {
-        return { success: false, error: "Session expired", requiresReauth: true };
-      }
-      if (response.status === 402) {
-        return { success: false, error: "Insufficient credits", requiresCredits: true };
-      }
-      // Try to parse error message for credit-related errors
-      try {
-        const errorData = await response.json();
-        const errorMsg = errorData.error || errorData.message || "";
-        if (isCreditErrorMessage(errorMsg)) {
-          return { success: false, error: errorMsg, requiresCredits: true };
-        }
-        return { success: false, error: errorMsg || `API call failed: ${response.status}` };
-      } catch {
-        return { success: false, error: `API call failed: ${response.status}` };
-      }
-    }
+    if (!res.ok) return items.map((i) => i.title);
+    const data = await res.json();
+    const content: string = data.choices?.[0]?.message?.content || "";
 
-    const text = await response.text();
-
-    // Handle SSE-formatted responses from the proxy
-    if (text.startsWith("data: ")) {
-      const lines = text.split("\n").filter((l) => l.startsWith("data: "));
-      let contents = "";
-      let searchResults: Array<{ title?: string; url?: string }> = [];
-      for (const line of lines) {
-        try {
-          const parsed = JSON.parse(line.slice(6));
-          if (parsed.search_results) {
-            searchResults = parsed.search_results;
-          }
-          const delta = parsed.choices?.[0]?.delta?.content;
-          if (delta) {
-            contents += delta;
-          }
-        } catch {
-          // skip unparseable chunks (e.g. [DONE])
-        }
-      }
-      return { success: true, data: { contents: contents || undefined, search_results: searchResults.length > 0 ? searchResults : undefined } };
+    // Parse numbered list back into array
+    const lines = content.split("\n").filter((l: string) => l.trim());
+    const translations: string[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const line = lines[i] || "";
+      // Strip leading "N. " numbering
+      const translated = line.replace(/^\d+\.\s*/, "").trim();
+      translations.push(translated || items[i].title);
     }
-
-    try {
-      const data = JSON.parse(text);
-      return { success: true, data };
-    } catch {
-      return { success: false, error: `Invalid JSON response: ${text.substring(0, 200)}` };
-    }
-  } catch (error) {
-    return { success: false, error: error instanceof Error ? error.message : "Unknown error" };
+    return translations;
+  } catch {
+    return items.map((i) => i.title);
   }
 }
 
-function parsePublishedDate(dateValue: unknown): string | undefined {
-  if (!dateValue) return undefined;
-
-  if (typeof dateValue === "string") {
-    const parsed = new Date(dateValue);
-    if (!isNaN(parsed.getTime())) {
-      return parsed.toISOString();
-    }
-  }
-
-  if (dateValue instanceof Date && !isNaN(dateValue.getTime())) {
-    return dateValue.toISOString();
-  }
-
-  if (typeof dateValue === "number") {
-    const timestamp = dateValue > 1e12 ? dateValue : dateValue * 1000;
-    const parsed = new Date(timestamp);
-    if (!isNaN(parsed.getTime())) {
-      return parsed.toISOString();
-    }
-  }
-
-  return undefined;
-}
-
-interface SearchOptions {
-  maxResults?: number;
-  accessToken?: string;
-  startDate?: string;
-}
-
-export async function searchEvents(
-  query: string,
-  options?: SearchOptions
-): Promise<{
-  results: Array<{
-    title: string;
-    url: string;
-    content: string;
-    publishedDate?: string;
-    source?: string;
-  }>;
-  requiresReauth?: boolean;
-  requiresCredits?: boolean;
-}> {
-  const searchBody: Record<string, any> = {
-    query,
-    searchType: "news",
-    maxNumResults: options?.maxResults || 20,
-  };
-
-  if (options?.startDate) {
-    searchBody.start_date = options.startDate;
-  }
-
-  if (options?.accessToken) {
-    const proxyResult = await callViaProxy("/v1/search", searchBody, options.accessToken);
-
-    if (!proxyResult.success) {
-      if (proxyResult.requiresReauth) {
-        return { results: [], requiresReauth: true };
-      }
-      if (proxyResult.requiresCredits) {
-        return { results: [], requiresCredits: true };
-      }
-      throw new Error(proxyResult.error || "Search failed");
-    }
-
-    const response = proxyResult.data;
-    if (!response.results) {
-      return { results: [] };
-    }
-
-    return {
-      results: response.results.map((result: any) => {
-        const dateValue = result.date || result.publication_date;
-        return {
-          title: result.title || "Untitled",
-          url: result.url || "",
-          content: typeof result.content === "string" ? result.content : "",
-          publishedDate: parsePublishedDate(dateValue),
-          source: result.source,
-        };
-      }),
-    };
-  }
-
+function gdeltDateToIso(seendate: string): string | undefined {
+  if (!seendate || seendate.length < 15) return undefined;
   try {
-    const valyu = getValyuClient();
-    const response = await valyu.search(query, {
-      searchType: "news",
-      maxNumResults: options?.maxResults || 20,
-      ...(options?.startDate && { startDate: options.startDate }),
-    });
-
-    if (!response.results) {
-      return { results: [] };
-    }
-
-    return {
-      results: response.results.map((result) => {
-        const dateValue = result.date || result.publication_date;
-        return {
-          title: result.title || "Untitled",
-          url: result.url || "",
-          content: typeof result.content === "string" ? result.content : "",
-          publishedDate: parsePublishedDate(dateValue),
-          source: result.source,
-        };
-      }),
-    };
-  } catch (error) {
-    console.error("Search error:", error);
-    // Check if it's a credit error
-    const errorMsg = error instanceof Error ? error.message : String(error);
-    if (isCreditErrorMessage(errorMsg)) {
-      return { results: [], requiresCredits: true };
-    }
-    throw error;
+    const y = seendate.slice(0, 4);
+    const mo = seendate.slice(4, 6);
+    const d = seendate.slice(6, 8);
+    const h = seendate.slice(9, 11);
+    const mi = seendate.slice(11, 13);
+    const s = seendate.slice(13, 15);
+    return new Date(`${y}-${mo}-${d}T${h}:${mi}:${s}Z`).toISOString();
+  } catch {
+    return undefined;
   }
 }
+
+// ============================================================
+// Wikipedia REST API — free encyclopedic knowledge (no key)
+// ============================================================
+
+interface WikiSummary {
+  title: string;
+  extract: string;
+  content_urls?: { desktop?: { page?: string } };
+}
+
+async function wikiSummary(topic: string): Promise<WikiSummary | null> {
+  const slug = encodeURIComponent(topic.replace(/ /g, "_"));
+  try {
+    const res = await fetch(`https://en.wikipedia.org/api/rest_v1/page/summary/${slug}`, {
+      headers: { "User-Agent": "GlobalThreatMap/2.0 (free intelligence layer)" },
+      cache: "no-store",
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function wikiSearch(
+  query: string,
+  limit = 5
+): Promise<Array<{ title: string; snippet: string; url: string }>> {
+  const params = new URLSearchParams({
+    action: "query",
+    list: "search",
+    srsearch: query,
+    srlimit: String(limit),
+    format: "json",
+    origin: "*",
+  });
+  try {
+    const res = await fetch(`https://en.wikipedia.org/w/api.php?${params}`);
+    if (!res.ok) return [];
+    const data = await res.json();
+    return (data.query?.search || []).map((s: { title: string; snippet: string }) => ({
+      title: s.title,
+      snippet: s.snippet.replace(/<[^>]+>/g, ""),
+      url: `https://en.wikipedia.org/wiki/${encodeURIComponent(s.title.replace(/ /g, "_"))}`,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function wikiUrl(title: string): string {
+  return `https://en.wikipedia.org/wiki/${encodeURIComponent(title.replace(/ /g, "_"))}`;
+}
+
+// ============================================================
+// Groq API — optional LLM synthesis (free tier, key required)
+// Sign up at console.groq.com — 30 req/min, 14k req/day free
+// ============================================================
+
+async function groqSynthesize(systemPrompt: string, userContent: string): Promise<string | null> {
+  const key = process.env.GROQ_API_KEY;
+  if (!key) return null;
+  try {
+    const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "llama-3.3-70b-versatile",
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userContent },
+        ],
+        max_tokens: 2048,
+        temperature: 0.3,
+      }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    return data.choices?.[0]?.message?.content || null;
+  } catch {
+    return null;
+  }
+}
+
+// ============================================================
+// Entity type classifier (preserved from original)
+// ============================================================
 
 type EntityType = "organization" | "person" | "country" | "group";
 
@@ -274,9 +229,7 @@ function classifyEntityType(name: string, content: string): EntityType {
   const lowerName = name.toLowerCase().trim();
   const lowerContent = content.toLowerCase();
 
-  if (COUNTRIES.has(lowerName)) {
-    return "country";
-  }
+  if (COUNTRIES.has(lowerName)) return "country";
 
   const countryIndicators = [
     "sovereign nation", "republic of", "kingdom of", "nation state",
@@ -307,110 +260,81 @@ function classifyEntityType(name: string, content: string): EntityType {
   ];
   const orgScore = orgIndicators.filter(ind => lowerContent.includes(ind)).length;
 
-  const scores = [
-    { type: "country" as EntityType, score: countryScore * 2 },
-    { type: "group" as EntityType, score: groupScore * 1.5 },
-    { type: "person" as EntityType, score: personScore },
-    { type: "organization" as EntityType, score: orgScore },
+  const scores: { type: EntityType; score: number }[] = [
+    { type: "country", score: countryScore * 2 },
+    { type: "group", score: groupScore * 1.5 },
+    { type: "person", score: personScore },
+    { type: "organization", score: orgScore },
   ];
-
   scores.sort((a, b) => b.score - a.score);
 
-  if (scores[0].score > 0) {
-    return scores[0].type;
-  }
+  return scores[0].score > 0 ? scores[0].type : "organization";
+}
 
-  return "organization";
+// ============================================================
+// Public API — same interface as original lib/valyu.ts
+// ============================================================
+
+export class CreditError extends Error {
+  constructor(message = "Insufficient credits") {
+    super(message);
+    this.name = "CreditError";
+  }
+}
+
+interface SearchOptions {
+  maxResults?: number;
+  accessToken?: string;
+  startDate?: string;
+}
+
+export async function searchEvents(
+  query: string,
+  options?: SearchOptions
+): Promise<{
+  results: Array<{ title: string; url: string; content: string; publishedDate?: string; source?: string; language?: string }>;
+  requiresReauth?: boolean;
+  requiresCredits?: boolean;
+}> {
+  const articles = await fetchGdeltArticles(query, options?.maxResults || 20);
+  return {
+    results: articles.map((a) => ({
+      title: a.title,
+      url: a.url,
+      content: a.title,
+      publishedDate: gdeltDateToIso(a.seendate),
+      source: a.domain || a.sourcecountry,
+      language: a.language || "English",
+    })),
+  };
 }
 
 interface EntityOptions {
   accessToken?: string;
 }
 
-export async function getEntityResearch(entityName: string, options?: EntityOptions) {
-  const searchBody = {
-    query: `${entityName} profile background information`,
-    searchType: "all",
-    maxNumResults: 10,
+export async function getEntityResearch(entityName: string, _options?: EntityOptions) {
+  const [summary, searchResults] = await Promise.all([
+    wikiSummary(entityName),
+    wikiSearch(`${entityName} background history`, 4),
+  ]);
+
+  const description = summary?.extract || searchResults.map((r) => r.snippet).join(" ") || "";
+  if (!description) return null;
+
+  return {
+    name: entityName,
+    description: description.slice(0, 1000),
+    type: classifyEntityType(entityName, description),
+    data: {
+      sources: [
+        ...(summary
+          ? [{ title: summary.title, url: summary.content_urls?.desktop?.page || wikiUrl(entityName) }]
+          : []),
+        ...searchResults.map((r) => ({ title: r.title, url: r.url })),
+      ],
+    },
   };
-
-  if (options?.accessToken) {
-    const proxyResult = await callViaProxy("/v1/search", searchBody, options.accessToken);
-
-    if (!proxyResult.success) {
-      if (proxyResult.requiresReauth) {
-        return null;
-      }
-      if (proxyResult.requiresCredits) {
-        throw new CreditError(proxyResult.error);
-      }
-      throw new Error(proxyResult.error || "Entity research failed");
-    }
-
-    const response = proxyResult.data;
-    if (!response.results || response.results.length === 0) {
-      return null;
-    }
-
-    const combinedContent = response.results
-      .map((r: any) => (typeof r.content === "string" ? r.content : ""))
-      .join("\n\n");
-
-    const entityType = classifyEntityType(entityName, combinedContent);
-
-    return {
-      name: entityName,
-      description: combinedContent.slice(0, 1000),
-      type: entityType,
-      data: {
-        sources: response.results.map((r: any) => ({
-          title: r.title,
-          url: r.url,
-        })),
-      },
-    };
-  }
-
-  try {
-    const valyu = getValyuClient();
-    const response = await valyu.search(
-      `${entityName} profile background information`,
-      {
-        searchType: "all",
-        maxNumResults: 10,
-      }
-    );
-
-    if (!response.results || response.results.length === 0) {
-      return null;
-    }
-
-    const combinedContent = response.results
-      .map((r) => (typeof r.content === "string" ? r.content : ""))
-      .join("\n\n");
-
-    const entityType = classifyEntityType(entityName, combinedContent);
-
-    return {
-      name: entityName,
-      description: combinedContent.slice(0, 1000),
-      type: entityType,
-      data: {
-        sources: response.results.map((r) => ({
-          title: r.title,
-          url: r.url,
-        })),
-      },
-    };
-  } catch (error) {
-    console.error("Entity research error:", error);
-    // Check if it's a credit error
-    const errorMsg = error instanceof Error ? error.message : String(error);
-    if (isCreditErrorMessage(errorMsg)) {
-      throw new CreditError(errorMsg);
-    }
-    throw error;
-  }
 }
 
 interface EntityStreamChunk {
@@ -423,148 +347,48 @@ interface EntityStreamChunk {
 
 export async function* streamEntityResearch(
   entityName: string,
-  options?: EntityOptions
+  _options?: EntityOptions
 ): AsyncGenerator<EntityStreamChunk> {
-  const query = `Provide a comprehensive overview of ${entityName}. Include:
-- What/who they are and their background
-- Key facts, history, and significance
-- Notable activities, operations, or achievements
-- Current status and recent developments
-- Geographic presence and areas of operation
+  const [summary, searchResults] = await Promise.all([
+    wikiSummary(entityName),
+    wikiSearch(`${entityName} activities operations significance`, 5),
+  ]);
 
-Be thorough but concise. Focus on verified facts from reliable sources.`;
+  const rawContent = [summary?.extract, ...searchResults.map((r) => r.snippet)]
+    .filter(Boolean)
+    .join("\n\n");
 
-  // Use OAuth proxy if accessToken is provided
-  if (options?.accessToken) {
-    try {
-      const proxyResult = await callViaProxy(
-        "/v1/answer",
-        {
-          query,
-          excluded_sources: ["wikipedia.org"],
-        },
-        options.accessToken
-      );
-
-      if (!proxyResult.success) {
-        yield {
-          type: "error",
-          error: proxyResult.error || "Failed to get entity research",
-          requiresCredits: proxyResult.requiresCredits,
-        };
-        return;
-      }
-
-      const data = proxyResult.data;
-      if (data.contents) {
-        yield { type: "content", content: data.contents };
-      }
-      if (data.search_results) {
-        yield {
-          type: "sources",
-          sources: data.search_results.map((s: { title?: string; url?: string }) => ({
-            title: s.title || "Source",
-            url: s.url || "",
-          })),
-        };
-      }
-      yield { type: "done" };
-    } catch (error) {
-      const errorMsg = error instanceof Error ? error.message : "Unknown error occurred";
-      yield {
-        type: "error",
-        error: errorMsg,
-        requiresCredits: isCreditErrorMessage(errorMsg),
-      };
-    }
+  if (!rawContent) {
+    yield { type: "error", error: `No information found for "${entityName}"` };
     return;
   }
 
-  // Self-hosted mode: use SDK with streaming
-  const valyu = getValyuClient();
+  const sources = [
+    ...(summary
+      ? [{ title: summary.title, url: summary.content_urls?.desktop?.page || wikiUrl(entityName) }]
+      : []),
+    ...searchResults.map((r) => ({ title: r.title, url: r.url })),
+  ];
 
-  try {
-    const stream = await valyu.answer(query, {
-      excludedSources: ["wikipedia.org"],
-      streaming: true,
-    });
+  const synthesized = await groqSynthesize(
+    "You are an OSINT analyst. Provide a concise intelligence overview covering: who/what they are, background, key facts, notable activities, current status, and geographic presence. Use markdown headers.",
+    `Topic: ${entityName}\n\nSource material:\n${rawContent.slice(0, 4000)}`
+  );
 
-    if (Symbol.asyncIterator in (stream as object)) {
-      for await (const chunk of stream as AsyncGenerator<{
-        type: string;
-        content?: string;
-        search_results?: Array<{ title?: string; url?: string }>;
-      }>) {
-        if (chunk.type === "content" && chunk.content) {
-          yield { type: "content", content: chunk.content };
-        } else if (chunk.type === "search_results" && chunk.search_results) {
-          yield {
-            type: "sources",
-            sources: chunk.search_results.map((s) => ({
-              title: s.title || "Source",
-              url: s.url || "",
-            })),
-          };
-        }
-      }
-    }
-
-    yield { type: "done" };
-  } catch (error) {
-    const errorMsg = error instanceof Error ? error.message : "Unknown error occurred";
-    yield {
-      type: "error",
-      error: errorMsg,
-      requiresCredits: isCreditErrorMessage(errorMsg),
-    };
-  }
+  yield { type: "content", content: synthesized || rawContent };
+  yield { type: "sources", sources };
+  yield { type: "done" };
 }
 
-export async function searchEntityLocations(entityName: string, options?: EntityOptions) {
-  const searchBody = {
-    query: `${entityName} headquarters offices locations branches worldwide operations`,
-    searchType: "all",
-    maxNumResults: 15,
-  };
-
-  if (options?.accessToken) {
-    const proxyResult = await callViaProxy("/v1/search", searchBody, options.accessToken);
-
-    if (!proxyResult.success) {
-      return "";
-    }
-
-    const response = proxyResult.data;
-    if (!response.results || response.results.length === 0) {
-      return "";
-    }
-
-    return response.results
-      .map((r: any) => (typeof r.content === "string" ? r.content : ""))
-      .join("\n\n");
-  }
-
-  try {
-    const valyu = getValyuClient();
-    const response = await valyu.search(
-      `${entityName} headquarters offices locations branches worldwide operations`,
-      {
-        searchType: "all",
-        maxNumResults: 15,
-      }
-    );
-
-    if (!response.results || response.results.length === 0) {
-      return "";
-    }
-
-    return response.results
-      .map((r) => (typeof r.content === "string" ? r.content : ""))
-      .join("\n\n");
-  } catch (error) {
-    console.error("Entity locations error:", error);
-    return "";
-  }
+export async function searchEntityLocations(
+  entityName: string,
+  _options?: EntityOptions
+): Promise<string> {
+  const results = await wikiSearch(
+    `${entityName} headquarters locations operations offices worldwide`,
+    5
+  );
+  return results.map((r) => r.snippet).join("\n\n");
 }
 
 export interface DeepResearchResult {
@@ -577,232 +401,140 @@ export interface DeepResearchResult {
   pdfUrl?: string;
 }
 
-async function deepResearchViaProxy(
-  topic: string,
-  accessToken: string
-): Promise<DeepResearchResult> {
-  const query = `Intelligence dossier on ${topic}. Include:
-- Background and overview
-- Key locations and geographic presence
-- Organizational structure and leadership
-- Related entities, allies, and adversaries
-- Recent activities and incidents
-- Threat assessment and capabilities
-- Timeline of significant events`;
-
-  // Create task via proxy
-  const createResult = await callViaProxy(
-    "/v1/deepresearch/tasks",
-    {
-      query,
-      mode: "fast",
-      output_formats: ["markdown", "pdf"],
-      deliverables: [
-        {
-          type: "csv",
-          description: `Intelligence data export for ${topic} with columns for locations, entities, relationships, events, and sources`,
-          columns: ["Category", "Name", "Description", "Location", "Coordinates", "Date", "Relationship", "Source URL"],
-          include_headers: true,
-        },
-        {
-          type: "pptx",
-          description: `Executive intelligence briefing on ${topic} with key findings, threat assessment, and recommendations`,
-          slides: 8,
-        },
-      ],
-    },
-    accessToken
-  );
-
-  if (!createResult.success || !createResult.data?.deepresearch_id) {
-    console.error("Failed to create deep research task via proxy:", createResult.error);
-    return { summary: "Research failed. Please try again.", sources: [] };
-  }
-
-  const taskId = createResult.data.deepresearch_id;
-
-  // Poll for completion
-  const maxAttempts = 120; // 10 minutes at 5 second intervals
-  for (let i = 0; i < maxAttempts; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 5000));
-
-    const statusResponse = await fetch(OAUTH_PROXY_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        path: `/v1/deepresearch/tasks/${taskId}/status`,
-        method: "GET",
-      }),
-    });
-
-    if (!statusResponse.ok) {
-      continue;
-    }
-
-    const statusData = await statusResponse.json();
-
-    if (statusData.status === "completed") {
-      const deliverables: DeepResearchResult["deliverables"] = {};
-      if (statusData.deliverables) {
-        for (const d of statusData.deliverables) {
-          if (d.status === "completed" && d.url) {
-            if (d.type === "csv") {
-              deliverables.csv = { url: d.url, title: d.title };
-            } else if (d.type === "pptx") {
-              deliverables.pptx = { url: d.url, title: d.title };
-            }
-          }
-        }
-      }
-
-      return {
-        summary: typeof statusData.output === "string" ? statusData.output : JSON.stringify(statusData.output),
-        sources: (statusData.sources || []).map((s: { title?: string; url?: string }) => ({
-          title: s.title || "Source",
-          url: s.url || "",
-        })),
-        deliverables: Object.keys(deliverables).length > 0 ? deliverables : undefined,
-        pdfUrl: statusData.pdf_url,
-      };
-    }
-
-    if (statusData.status === "failed") {
-      console.error("Deep research failed:", statusData.error);
-      return { summary: "Research did not complete successfully.", sources: [] };
-    }
-  }
-
-  return { summary: "Research timed out.", sources: [] };
-}
-
 export async function deepResearch(
   topic: string,
-  options?: EntityOptions
+  _options?: EntityOptions
 ): Promise<DeepResearchResult> {
-  // Use OAuth proxy if accessToken is provided
-  if (options?.accessToken) {
-    return deepResearchViaProxy(topic, options.accessToken);
-  }
+  const [summary, searchResults, gdeltArticles] = await Promise.all([
+    wikiSummary(topic),
+    wikiSearch(`${topic} history background operations leadership`, 8),
+    fetchGdeltArticles(topic, 10),
+  ]);
 
-  // Self-hosted mode: use API key directly
-  try {
-    const valyu = getValyuClient();
+  const sources = [
+    ...(summary
+      ? [{ title: summary.title, url: summary.content_urls?.desktop?.page || wikiUrl(topic) }]
+      : []),
+    ...searchResults.map((r) => ({ title: r.title, url: r.url })),
+    ...gdeltArticles.slice(0, 5).map((a) => ({ title: a.title, url: a.url })),
+  ];
 
-    // Create deep research task with deliverables
-    const task = await valyu.deepresearch.create({
-      query: `Intelligence dossier on ${topic}. Include:
-- Background and overview
-- Key locations and geographic presence
-- Organizational structure and leadership
-- Related entities, allies, and adversaries
-- Recent activities and incidents
-- Threat assessment and capabilities
-- Timeline of significant events`,
-      mode: "fast",
-      outputFormats: ["markdown", "pdf"],
-      deliverables: [
-        {
-          type: "csv",
-          description: `Intelligence data export for ${topic} with columns for locations, entities, relationships, events, and sources`,
-          columns: [
-            "Category",
-            "Name",
-            "Description",
-            "Location",
-            "Coordinates",
-            "Date",
-            "Relationship",
-            "Source URL",
-          ],
-          includeHeaders: true,
-        },
-        {
-          type: "pptx",
-          description: `Executive intelligence briefing on ${topic} with key findings, threat assessment, and recommendations`,
-          slides: 8,
-        },
-      ],
-    });
+  const rawText = [
+    summary?.extract,
+    ...searchResults.map((r) => r.snippet),
+    ...gdeltArticles.map((a) => a.title),
+  ]
+    .filter(Boolean)
+    .join("\n\n")
+    .slice(0, 6000);
 
-    if (!task.success || !task.deepresearch_id) {
-      console.error("Failed to create deep research task:", task.error);
-      return { summary: "Research failed. Please try again.", sources: [] };
-    }
+  const synthesized = await groqSynthesize(
+    `You are a senior OSINT intelligence analyst. Write a structured intelligence dossier using these sections:
+## Background & Overview
+## Geographic Presence
+## Key Entities & Leadership
+## Related Organizations & Allies
+## Recent Activities & Incidents
+## Threat Assessment
+## Timeline of Significant Events
 
-    // Wait for completion with progress logging
-    const result = await valyu.deepresearch.wait(task.deepresearch_id, {
-      pollInterval: 5000,
-      maxWaitTime: 600000, // 10 minutes for fast mode
-      onProgress: (status) => {
-        if (status.progress) {
-          console.log(`Deep research progress: ${status.progress.current_step}/${status.progress.total_steps}`);
-        }
-      },
-    });
+Be factual, concise, and analytical.`,
+    `Subject: ${topic}\n\nSource material:\n${rawText}`
+  );
 
-    if (result.status !== "completed") {
-      console.error("Deep research failed:", result.error);
-      return { summary: "Research did not complete successfully.", sources: [] };
-    }
-
-    // Extract deliverables
-    const deliverables: DeepResearchResult["deliverables"] = {};
-    if (result.deliverables) {
-      for (const d of result.deliverables) {
-        if (d.status === "completed" && d.url) {
-          if (d.type === "csv") {
-            deliverables.csv = { url: d.url, title: d.title };
-          } else if (d.type === "pptx") {
-            deliverables.pptx = { url: d.url, title: d.title };
-          }
-        }
-      }
-    }
-
-    return {
-      summary: typeof result.output === "string" ? result.output : JSON.stringify(result.output),
-      sources: (result.sources || []).map((s) => ({
-        title: s.title || "Source",
-        url: s.url || "",
-      })),
-      deliverables: Object.keys(deliverables).length > 0 ? deliverables : undefined,
-      pdfUrl: result.pdf_url,
-    };
-  } catch (error) {
-    console.error("Deep research error:", error);
-    // Fallback to simple search if deep research fails
-    const valyu = getValyuClient();
-    const response = await valyu.search(`comprehensive analysis: ${topic}`, {
-      searchType: "all",
-      maxNumResults: 30,
-    });
-
-    if (!response.results) {
-      return { summary: "No research results found.", sources: [] };
-    }
-
-    const summary = response.results
-      .slice(0, 10)
-      .map((r) => (typeof r.content === "string" ? r.content : ""))
-      .join("\n\n")
-      .slice(0, 3000);
-
-    return {
-      summary,
-      sources: response.results.map((r) => ({
-        title: r.title || "Untitled",
-        url: r.url || "",
-      })),
-    };
-  }
+  return {
+    summary: synthesized || rawText.slice(0, 3000),
+    sources,
+  };
 }
 
 interface ConflictResult {
   answer: string;
   sources: { title: string; url: string }[];
+}
+
+export async function getCountryConflicts(
+  country: string,
+  _options?: EntityOptions
+): Promise<{ past: ConflictResult; current: ConflictResult }> {
+  const [historySummary, historySearch, currentArticles, currentSearch] = await Promise.all([
+    wikiSummary(`Military history of ${country}`),
+    wikiSearch(`${country} historical wars conflicts military`, 5),
+    fetchGdeltArticles(`${country} conflict military tension war 2025 2026`, 10),
+    wikiSearch(`${country} current conflict 2025`, 3),
+  ]);
+
+  const historySources = [
+    ...(historySummary
+      ? [{ title: historySummary.title, url: historySummary.content_urls?.desktop?.page || wikiUrl(`Military history of ${country}`) }]
+      : []),
+    ...historySearch.map((r) => ({ title: r.title, url: r.url })),
+  ];
+  const currentSources = [
+    ...currentArticles.map((a) => ({ title: a.title, url: a.url })),
+    ...currentSearch.map((r) => ({ title: r.title, url: r.url })),
+  ];
+
+  const historyRaw = [historySummary?.extract, ...historySearch.map((r) => r.snippet)]
+    .filter(Boolean)
+    .join("\n\n")
+    .slice(0, 3000);
+
+  const currentRaw = [
+    ...currentArticles.map((a) => a.title),
+    ...currentSearch.map((r) => r.snippet),
+  ]
+    .filter(Boolean)
+    .join("\n\n")
+    .slice(0, 3000);
+
+  const [pastAnswer, currentAnswer] = await Promise.all([
+    groqSynthesize(
+      "You are a conflict historian. List the major historical wars, conflicts, and military engagements with dates, opposing parties, and brief outcomes. Use bullet points. Be factual.",
+      `Country: ${country}\n\nHistorical source material:\n${historyRaw || "No data available."}`
+    ),
+    groqSynthesize(
+      "You are a conflict analyst. List current, ongoing conflicts, military tensions, and security threats as of 2025-2026. Include active operations, border disputes, civil unrest, and geopolitical tensions. Use bullet points. If no current conflicts, state that clearly.",
+      `Country: ${country}\n\nRecent news and information:\n${currentRaw || "No recent data available."}`
+    ),
+  ]);
+
+  return {
+    past: {
+      answer: pastAnswer || historyRaw || `No historical conflict data found for ${country}.`,
+      sources: historySources,
+    },
+    current: {
+      answer: currentAnswer || currentRaw || `No current conflict data found for ${country}.`,
+      sources: currentSources,
+    },
+  };
+}
+
+export type ConflictStreamChunk = {
+  type: "current_content" | "current_sources" | "past_content" | "past_sources" | "done" | "error";
+  content?: string;
+  sources?: Array<{ title: string; url: string }>;
+  error?: string;
+};
+
+export async function* streamCountryConflicts(
+  country: string,
+  _options?: EntityOptions
+): AsyncGenerator<ConflictStreamChunk> {
+  try {
+    const result = await getCountryConflicts(country);
+    yield { type: "current_content", content: result.current.answer };
+    yield { type: "current_sources", sources: result.current.sources };
+    yield { type: "past_content", content: result.past.answer };
+    yield { type: "past_sources", sources: result.past.sources };
+    yield { type: "done" };
+  } catch (error) {
+    yield {
+      type: "error",
+      error: error instanceof Error ? error.message : "Unknown error occurred",
+    };
+  }
 }
 
 export interface MilitaryBase {
@@ -815,7 +547,7 @@ export interface MilitaryBase {
 
 /**
  * Comprehensive hardcoded list of US and NATO military bases worldwide
- * with precise city-level coordinates sourced from extensive research
+ * with precise city-level coordinates
  */
 export function getMilitaryBases(): MilitaryBase[] {
   return [
@@ -939,7 +671,6 @@ export function getMilitaryBases(): MilitaryBase[] {
     // ===== AFRICA - NORTH =====
     { country: "Egypt", baseName: "Cairo West Air Base", latitude: 30.1164, longitude: 30.9153, type: "usa" },
     { country: "Egypt", baseName: "Borg El Arab Airport", latitude: 30.9177, longitude: 29.6964, type: "usa" },
-    // { country: "Tunisia", baseName: "Sidi Ahmed Air Base", latitude: 37.2453, longitude: 9.7944, type: "usa" },
     { country: "Morocco", baseName: "Tan-Tan Air Base", latitude: 28.4482, longitude: -11.1613, type: "usa" },
     { country: "Libya", baseName: "Misrata Air Base", latitude: 32.3250, longitude: 15.0611, type: "usa" },
 
@@ -1164,7 +895,6 @@ export function getMilitaryBases(): MilitaryBase[] {
     { country: "North Macedonia", baseName: "Petrovec Airport", latitude: 41.9617, longitude: 21.6214, type: "nato" },
 
     // ===== NATO - DENMARK =====
-    { country: "Denmark", baseName: "Thule Air Base", latitude: 76.5312, longitude: -68.7031, type: "usa" },
     { country: "Denmark", baseName: "Fighter Wing Skrydstrup", latitude: 55.2258, longitude: 9.2639, type: "nato" },
 
     // ===== NATO - CANADA =====
@@ -1173,222 +903,4 @@ export function getMilitaryBases(): MilitaryBase[] {
     { country: "Canada", baseName: "CFB Cold Lake", latitude: 54.4050, longitude: -110.2778, type: "nato" },
     { country: "Canada", baseName: "CFB Bagotville", latitude: 48.3311, longitude: -70.9969, type: "nato" },
   ];
-}
-
-export async function getCountryConflicts(
-  country: string,
-  options?: EntityOptions
-): Promise<{ past: ConflictResult; current: ConflictResult }> {
-  const pastQuery = `List all major historical wars, conflicts, and military engagements that ${country} has been involved in throughout history (excluding any ongoing conflicts). Include the dates, opposing parties, and brief outcomes for each conflict. Focus on conflicts that have ended.`;
-  const currentQuery = `List all current, ongoing, or brewing conflicts, wars, military tensions, and security threats involving ${country} as of 2025-2026. Include active military operations, border disputes, civil unrest, terrorism threats, and geopolitical tensions. If there are no current conflicts, state that clearly.`;
-
-  type AnswerResponse = {
-    contents?: string;
-    search_results?: Array<{ title?: string; url?: string }>;
-  };
-
-  // Use OAuth proxy if accessToken is provided
-  if (options?.accessToken) {
-    const [pastResult, currentResult] = await Promise.all([
-      callViaProxy("/v1/answer", { query: pastQuery, excluded_sources: ["wikipedia.org"] }, options.accessToken),
-      callViaProxy("/v1/answer", { query: currentQuery, excluded_sources: ["wikipedia.org"] }, options.accessToken),
-    ]);
-
-    const pastData = pastResult.success ? pastResult.data : {};
-    const currentData = currentResult.success ? currentResult.data : {};
-
-    return {
-      past: {
-        answer: pastData.contents || "No historical conflict information found.",
-        sources: (pastData.search_results || []).map((s: { title?: string; url?: string }) => ({
-          title: s.title || "Source",
-          url: s.url || "",
-        })),
-      },
-      current: {
-        answer: currentData.contents || "No current conflict information found.",
-        sources: (currentData.search_results || []).map((s: { title?: string; url?: string }) => ({
-          title: s.title || "Source",
-          url: s.url || "",
-        })),
-      },
-    };
-  }
-
-  // Self-hosted mode: use SDK directly
-  const valyu = getValyuClient();
-
-  const [pastResponse, currentResponse] = await Promise.all([
-    valyu.answer(pastQuery, { excludedSources: ["wikipedia.org"] }),
-    valyu.answer(currentQuery, { excludedSources: ["wikipedia.org"] }),
-  ]);
-
-  const pastData = pastResponse as AnswerResponse;
-  const currentData = currentResponse as AnswerResponse;
-
-  return {
-    past: {
-      answer: pastData.contents || "No historical conflict information found.",
-      sources: (pastData.search_results || []).map((s) => ({
-        title: s.title || "Source",
-        url: s.url || "",
-      })),
-    },
-    current: {
-      answer: currentData.contents || "No current conflict information found.",
-      sources: (currentData.search_results || []).map((s) => ({
-        title: s.title || "Source",
-        url: s.url || "",
-      })),
-    },
-  };
-}
-
-export type ConflictStreamChunk = {
-  type: "current_content" | "current_sources" | "past_content" | "past_sources" | "done" | "error";
-  content?: string;
-  sources?: Array<{ title: string; url: string }>;
-  error?: string;
-};
-
-export async function* streamCountryConflicts(
-  country: string,
-  options?: EntityOptions
-): AsyncGenerator<ConflictStreamChunk> {
-  const currentQuery = `List all current, ongoing, or brewing conflicts, wars, military tensions, and security threats involving ${country} as of 2024-2026. Include active military operations, border disputes, civil unrest, terrorism threats, and geopolitical tensions. If there are no current conflicts, state that clearly.`;
-
-  const pastQuery = `List all major historical wars, conflicts, and military engagements that ${country} has been involved in throughout history (excluding any ongoing conflicts). Include the dates, opposing parties, and brief outcomes for each conflict. Focus on conflicts that have ended.`;
-
-  // Use OAuth proxy if accessToken is provided (non-streaming)
-  if (options?.accessToken) {
-    try {
-      // Run both queries in parallel to cut wait time in half
-      const [currentResult, pastResult] = await Promise.all([
-        callViaProxy(
-          "/v1/answer",
-          { query: currentQuery, excluded_sources: ["wikipedia.org"] },
-          options.accessToken
-        ),
-        callViaProxy(
-          "/v1/answer",
-          { query: pastQuery, excluded_sources: ["wikipedia.org"] },
-          options.accessToken
-        ),
-      ]);
-
-      // Handle reauth/credit errors
-      if (currentResult.requiresReauth || pastResult.requiresReauth) {
-        yield { type: "error", error: "Session expired. Please sign in again." };
-        return;
-      }
-      if (currentResult.requiresCredits || pastResult.requiresCredits) {
-        yield { type: "error", error: "Insufficient credits. Please top up." };
-        return;
-      }
-
-      // Yield current conflicts
-      if (currentResult.success && currentResult.data) {
-        yield { type: "current_content", content: currentResult.data.contents || "No current conflicts found." };
-        if (currentResult.data.search_results) {
-          yield {
-            type: "current_sources",
-            sources: currentResult.data.search_results.map((s: { title?: string; url?: string }) => ({
-              title: s.title || "Source",
-              url: s.url || "",
-            })),
-          };
-        }
-      } else {
-        yield { type: "current_content", content: "Unable to retrieve current conflicts." };
-        yield { type: "current_sources", sources: [] };
-      }
-
-      // Yield past conflicts
-      if (pastResult.success && pastResult.data) {
-        yield { type: "past_content", content: pastResult.data.contents || "No historical conflicts found." };
-        if (pastResult.data.search_results) {
-          yield {
-            type: "past_sources",
-            sources: pastResult.data.search_results.map((s: { title?: string; url?: string }) => ({
-              title: s.title || "Source",
-              url: s.url || "",
-            })),
-          };
-        }
-      } else {
-        yield { type: "past_content", content: "Unable to retrieve historical conflicts." };
-        yield { type: "past_sources", sources: [] };
-      }
-
-      yield { type: "done" };
-    } catch (error) {
-      yield {
-        type: "error",
-        error: error instanceof Error ? error.message : "Unknown error occurred",
-      };
-    }
-    return;
-  }
-
-  // Self-hosted mode: use SDK with streaming
-  const valyu = getValyuClient();
-
-  try {
-    const currentStream = await valyu.answer(currentQuery, {
-      excludedSources: ["wikipedia.org"],
-      streaming: true,
-    });
-
-    if (Symbol.asyncIterator in (currentStream as object)) {
-      for await (const chunk of currentStream as AsyncGenerator<{
-        type: string;
-        content?: string;
-        search_results?: Array<{ title?: string; url?: string }>;
-      }>) {
-        if (chunk.type === "content" && chunk.content) {
-          yield { type: "current_content", content: chunk.content };
-        } else if (chunk.type === "search_results" && chunk.search_results) {
-          yield {
-            type: "current_sources",
-            sources: chunk.search_results.map((s) => ({
-              title: s.title || "Source",
-              url: s.url || "",
-            })),
-          };
-        }
-      }
-    }
-
-    const pastStream = await valyu.answer(pastQuery, {
-      excludedSources: ["wikipedia.org"],
-      streaming: true,
-    });
-
-    if (Symbol.asyncIterator in (pastStream as object)) {
-      for await (const chunk of pastStream as AsyncGenerator<{
-        type: string;
-        content?: string;
-        search_results?: Array<{ title?: string; url?: string }>;
-      }>) {
-        if (chunk.type === "content" && chunk.content) {
-          yield { type: "past_content", content: chunk.content };
-        } else if (chunk.type === "search_results" && chunk.search_results) {
-          yield {
-            type: "past_sources",
-            sources: chunk.search_results.map((s) => ({
-              title: s.title || "Source",
-              url: s.url || "",
-            })),
-          };
-        }
-      }
-    }
-
-    yield { type: "done" };
-  } catch (error) {
-    yield {
-      type: "error",
-      error: error instanceof Error ? error.message : "Unknown error occurred",
-    };
-  }
 }

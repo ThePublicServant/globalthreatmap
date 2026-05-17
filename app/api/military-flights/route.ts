@@ -7,8 +7,15 @@ const CLIENT_SECRET = process.env.OPENSKY_CLIENT_SECRET;
 
 const CONFLICT_REGIONS = [
   { name: "Middle East", lamin: 12, lomin: 30, lamax: 42, lomax: 65 },
-  { name: "Ukraine-Black Sea", lamin: 44, lomin: 22, lamax: 53, lomax: 41 },
+  { name: "Ukraine / Black Sea", lamin: 44, lomin: 22, lamax: 53, lomax: 41 },
   { name: "Taiwan Strait", lamin: 21, lomin: 116, lamax: 28, lomax: 124 },
+  { name: "Europe", lamin: 35, lomin: -10, lamax: 72, lomax: 32 },
+  { name: "North America", lamin: 24, lomin: -130, lamax: 72, lomax: -60 },
+  { name: "Western Pacific", lamin: 10, lomin: 124, lamax: 55, lomax: 180 },
+  { name: "Korean Peninsula", lamin: 33, lomin: 120, lamax: 42, lomax: 132 },
+  { name: "South / Southeast Asia", lamin: -10, lomin: 60, lamax: 25, lomax: 116 },
+  { name: "Africa / Indian Ocean", lamin: -35, lomin: -20, lamax: 38, lomax: 58 },
+  { name: "South America", lamin: -55, lomin: -82, lamax: 12, lomax: -34 },
 ];
 
 // Military callsign prefixes
@@ -97,16 +104,16 @@ export interface MilitaryFlight {
   region: string;
 }
 
-// In-memory cache
+// In-memory cache — 15 min for anonymous (400 credits/day limit), 2 min if credentialed
 let cachedFlights: MilitaryFlight[] = [];
 let cacheTimestamp = 0;
-const CACHE_TTL = 60_000; // 60 seconds
+const CACHE_TTL = CLIENT_ID && CLIENT_SECRET ? 2 * 60_000 : 15 * 60_000;
 
 let accessToken: string | null = null;
 let tokenExpiry = 0;
 
 async function getAccessToken(): Promise<string | null> {
-  if (!CLIENT_ID || !CLIENT_SECRET) return null;
+  if (!CLIENT_ID || !CLIENT_SECRET) return null; // anonymous is fine
   if (accessToken && Date.now() < tokenExpiry) return accessToken;
 
   try {
@@ -127,7 +134,7 @@ async function getAccessToken(): Promise<string | null> {
 
     const data = await response.json();
     accessToken = data.access_token;
-    tokenExpiry = Date.now() + (data.expires_in - 60) * 1000; // Refresh 60s early
+    tokenExpiry = Date.now() + (data.expires_in - 60) * 1000;
     return accessToken;
   } catch {
     return null;
@@ -236,10 +243,10 @@ async function fetchRegionFlights(
         else if (squawk === "7700" || squawk === "7500") confidence = "medium";
       }
 
-      // Layer 7: Non-airline callsign from any country (catch military-style callsigns)
+      // Layer 7: Non-airline callsign from military-origin countries only
+      // (too noisy globally — only flag non-standard callsigns from countries with military activity)
       if (!isMilitary && callsign && !AIRLINE_PATTERN.test(callsign) && callsign.length >= 3) {
-        // Skip on-ground aircraft to reduce noise
-        if (!onGround) {
+        if (!onGround && MILITARY_ORIGIN_COUNTRIES.includes(originCountry)) {
           isMilitary = true;
           confidence = "low";
         }
@@ -272,13 +279,6 @@ async function fetchRegionFlights(
 }
 
 export async function GET() {
-  if (!CLIENT_ID || !CLIENT_SECRET) {
-    return NextResponse.json(
-      { error: "OpenSky credentials not configured" },
-      { status: 500 }
-    );
-  }
-
   // Return cached data if fresh
   if (Date.now() - cacheTimestamp < CACHE_TTL && cachedFlights.length > 0) {
     return NextResponse.json({

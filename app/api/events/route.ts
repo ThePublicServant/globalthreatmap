@@ -1,45 +1,114 @@
 import { NextResponse } from "next/server";
-import { searchEvents } from "@/lib/valyu";
+import { searchEvents, translateTitlesToEnglish } from "@/lib/valyu";
 import { isSelfHostedMode } from "@/lib/app-mode";
-import { classifyEvent, isAIClassificationEnabled } from "@/lib/ai-classifier";
+import { classifyEvent } from "@/lib/ai-classifier";
 import { generateEventId } from "@/lib/utils";
 import { extractKeywords, extractEntities } from "@/lib/event-classifier";
 import type { ThreatEvent } from "@/types";
 
 export const dynamic = "force-dynamic";
 
+// 12 queries — GDELT enforces ~1 req/5s per IP. 12 × 5.5s = ~66s total.
+// Fetched in the background so route handlers always return instantly from cache.
 const THREAT_QUERIES = [
-  "breaking news conflict military",
-  "geopolitical crisis tensions",
-  "protest demonstration unrest",
-  "natural disaster emergency",
-  "earthquake tsunami volcano eruption",
-  "hurricane typhoon cyclone storm",
-  "flooding wildfire drought extreme weather",
-  "terrorism attack security",
-  "cyber attack breach",
-  "diplomatic summit sanctions",
-  "shipping attack piracy maritime",
-  "kidnapping cartel violence crime",
-  "infrastructure dam power grid failure",
-  "food shortage commodity crisis",
-  "missile strike airstrike bombing",
-  "military deployment troops mobilization",
-  "arms deal weapons shipment defense",
-  "coup election interference political crisis",
-  "nuclear threat ballistic missile test",
-  "Iran US military strikes airstrikes 2026",
-  "Iran nuclear facilities attack escalation",
-  "Israel Hamas Gaza ceasefire offensive",
-  "Ukraine Russia frontline offensive counterattack",
-  "Yemen Houthi Red Sea shipping attacks",
-  "Sudan civil war RSF SAF Khartoum",
-  "Taiwan China military exercises strait",
-  "Iran Israel retaliation missile drone",
-  "NATO military deployment buildup",
-  "North Korea missile launch provocation",
-  "South China Sea Philippines military confrontation",
+  "Ukraine Russia war military offensive 2026",
+  "Israel Hamas Gaza conflict airstrike ceasefire",
+  "Iran nuclear military strike escalation",
+  "earthquake tsunami flood volcano disaster",
+  "terrorism bombing attack security threat",
+  "military coup political crisis civil war unrest",
+  "North Korea Taiwan China South China Sea military",
+  "wildfire hurricane typhoon cyclone storm disaster",
+  "cyberattack hacking ransomware data breach critical infrastructure",
+  "maritime piracy shipping attack Red Sea Houthi hijack",
+  "sanctions diplomatic crisis trade war economic collapse",
+  "disease outbreak epidemic health emergency 2026",
 ];
+
+interface EventCache {
+  events: ThreatEvent[];
+  timestamp: number;
+}
+let eventCache: EventCache | null = null;
+const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+
+// Background refresh — runs outside the request/response cycle
+let isRefreshing = false;
+
+async function backgroundRefresh(queries: string[] = THREAT_QUERIES, accessToken?: string): Promise<void> {
+  if (isRefreshing) return;
+  isRefreshing = true;
+  try {
+    const startDate = getStartDate();
+    const allResults = await fetchQueriesSequentially(queries, { maxResults: 20, accessToken, startDate });
+    const translatedResults = await translateNonEnglish(allResults);
+    const sortedEvents = await processSearchResults(translatedResults);
+    if (queries === THREAT_QUERIES) {
+      eventCache = { events: sortedEvents, timestamp: Date.now() };
+      console.log(`[events] Cache refreshed: ${sortedEvents.length} events`);
+    }
+  } catch (err) {
+    console.error("[events] Background refresh error:", err);
+  } finally {
+    isRefreshing = false;
+  }
+}
+
+// Kick off cache population on module load (10s delay avoids startup rate-limit clash)
+// and refresh every 15 minutes after that
+if (isSelfHostedMode()) {
+  setTimeout(backgroundRefresh, 10_000);
+  setInterval(backgroundRefresh, CACHE_TTL_MS);
+}
+
+type RawResult = { title: string; url: string; content: string; publishedDate?: string; source?: string; language?: string };
+
+// Sequential GDELT fetching with delay to respect rate limit
+async function fetchQueriesSequentially(
+  queries: string[],
+  options: { maxResults?: number; accessToken?: string; startDate?: string }
+): Promise<RawResult[]> {
+  const allResults: RawResult[] = [];
+
+  for (let i = 0; i < queries.length; i++) {
+    const result = await searchEvents(queries[i], options);
+    allResults.push(...result.results);
+    // Respect GDELT's rate limit: wait 5.5s between requests (skip delay after last)
+    if (i < queries.length - 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5500));
+    }
+  }
+
+  return allResults;
+}
+
+// Translate all non-English titles to English in batches of 20
+async function translateNonEnglish(results: RawResult[]): Promise<RawResult[]> {
+  const nonEnglishIndexes = results
+    .map((r, i) => ({ r, i }))
+    .filter(({ r }) => r.language && r.language !== "English");
+
+  if (nonEnglishIndexes.length === 0) return results;
+
+  const translated = [...results];
+  const batchSize = 20;
+
+  for (let b = 0; b < nonEnglishIndexes.length; b += batchSize) {
+    const batch = nonEnglishIndexes.slice(b, b + batchSize);
+    const items = batch.map(({ r }) => ({ title: r.title, language: r.language || "unknown" }));
+    const englishTitles = await translateTitlesToEnglish(items);
+    batch.forEach(({ i }, idx) => {
+      translated[i] = {
+        ...translated[i],
+        title: englishTitles[idx],
+        content: englishTitles[idx],
+        language: "English",
+      };
+    });
+  }
+
+  return translated;
+}
 
 function getStartDate(): string {
   const date = new Date();
@@ -126,38 +195,35 @@ async function processSearchResults(
     return true;
   });
 
-  const eventsWithLocations = await Promise.all(
-    uniqueResults.map(async (result) => {
-      const cleanedTitle = cleanContent(result.title);
-      const cleanedContent = cleanContent(result.content);
-      const fullText = `${cleanedTitle} ${cleanedContent}`;
+  // Process sequentially — required so Groq's per-call throttle (27 req/min) is respected.
+  const eventsWithLocations: (ThreatEvent | null)[] = [];
+  for (const result of uniqueResults) {
+    const cleanedTitle = cleanContent(result.title);
+    const cleanedContent = cleanContent(result.content);
+    const fullText = `${cleanedTitle} ${cleanedContent}`;
 
-      // Use AI classification (falls back to keywords if OpenAI not available)
-      const classification = await classifyEvent(cleanedTitle, cleanedContent);
+    const classification = await classifyEvent(cleanedTitle, cleanedContent);
 
-      // Skip events without valid locations
-      if (!classification.location || !isValidLocation(classification.location)) {
-        return null;
-      }
+    if (!classification.location || !isValidLocation(classification.location)) {
+      eventsWithLocations.push(null);
+      continue;
+    }
 
-      const event: ThreatEvent = {
-        id: generateEventId(),
-        title: cleanedTitle,
-        summary: cleanedContent.slice(0, 500),
-        category: classification.category,
-        threatLevel: classification.threatLevel,
-        location: classification.location,
-        timestamp: result.publishedDate || new Date().toISOString(),
-        source: result.source || "web",
-        sourceUrl: result.url,
-        entities: extractEntities(fullText),
-        keywords: extractKeywords(fullText),
-        rawContent: cleanedContent,
-      };
-
-      return event;
-    })
-  );
+    eventsWithLocations.push({
+      id: generateEventId(),
+      title: cleanedTitle,
+      summary: cleanedContent.slice(0, 500),
+      category: classification.category,
+      threatLevel: classification.threatLevel,
+      location: classification.location,
+      timestamp: result.publishedDate || new Date().toISOString(),
+      source: result.source || "web",
+      sourceUrl: result.url,
+      entities: extractEntities(fullText),
+      keywords: extractKeywords(fullText),
+      rawContent: cleanedContent,
+    });
+  }
 
   const validEvents = eventsWithLocations.filter(
     (event): event is ThreatEvent => event !== null
@@ -206,10 +272,9 @@ async function processSearchResults(
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
-  const query = searchParams.get("q");
   const accessToken = searchParams.get("accessToken");
+  const forceRefresh = searchParams.get("refresh") === "1";
 
-  // In valyu mode, require authentication
   const selfHosted = isSelfHostedMode();
   if (!selfHosted && !accessToken) {
     return NextResponse.json(
@@ -218,46 +283,22 @@ export async function GET(request: Request) {
     );
   }
 
-  try {
-    const searchQueries = query ? [query] : THREAT_QUERIES;
-    const tokenToUse = selfHosted ? undefined : accessToken;
-    const startDate = getStartDate();
-
-    const searchResultsArrays = await Promise.all(
-      searchQueries.map((q) => searchEvents(q, { maxResults: 20, accessToken: tokenToUse || undefined, startDate }))
-    );
-
-    const requiresReauth = searchResultsArrays.some((r) => r.requiresReauth);
-    if (requiresReauth) {
-      return NextResponse.json(
-        { error: "auth_error", message: "Session expired. Please sign in again.", requiresReauth: true },
-        { status: 401 }
-      );
-    }
-
-    const requiresCredits = searchResultsArrays.some((r) => r.requiresCredits);
-    if (requiresCredits) {
-      return NextResponse.json(
-        { error: "Insufficient credits", message: "Please top up credits" },
-        { status: 402 }
-      );
-    }
-
-    const allResults = searchResultsArrays.flatMap((r) => r.results);
-    const sortedEvents = await processSearchResults(allResults);
-
-    return NextResponse.json({
-      events: sortedEvents,
-      count: sortedEvents.length,
-      timestamp: new Date().toISOString(),
-    });
-  } catch (error) {
-    console.error("Error fetching events:", error);
-    return NextResponse.json(
-      { error: "Failed to fetch events" },
-      { status: 500 }
-    );
+  // Trigger background refresh if stale or forced
+  if (forceRefresh || !eventCache || Date.now() - eventCache.timestamp >= CACHE_TTL_MS) {
+    backgroundRefresh();
   }
+
+  if (!eventCache) {
+    return NextResponse.json({ events: [], count: 0, loading: true, timestamp: new Date().toISOString() });
+  }
+
+  return NextResponse.json({
+    events: eventCache.events,
+    count: eventCache.events.length,
+    cached: true,
+    loading: isRefreshing,
+    timestamp: new Date(eventCache.timestamp).toISOString(),
+  });
 }
 
 export async function POST(request: Request) {
@@ -267,7 +308,6 @@ export async function POST(request: Request) {
 
     const selfHosted = isSelfHostedMode();
 
-    // In valyu mode, require authentication
     if (!selfHosted && !accessToken) {
       return NextResponse.json(
         { error: "Authentication required", requiresReauth: true },
@@ -275,37 +315,36 @@ export async function POST(request: Request) {
       );
     }
 
+    const isDefaultQueries = !queries || !Array.isArray(queries) || queries.length === 0;
+
+    // For default queries, always return from background cache (never block)
+    if (isDefaultQueries || queries.join() === THREAT_QUERIES.join()) {
+      if (!eventCache || Date.now() - eventCache.timestamp >= CACHE_TTL_MS) {
+        backgroundRefresh();
+      }
+      if (!eventCache) {
+        return NextResponse.json({ events: [], count: 0, loading: true, timestamp: new Date().toISOString() });
+      }
+      return NextResponse.json({
+        events: eventCache.events,
+        count: eventCache.events.length,
+        cached: true,
+        loading: isRefreshing,
+        timestamp: new Date(eventCache.timestamp).toISOString(),
+      });
+    }
+
+    // Custom query — run it inline (user explicitly requested specific search)
     const tokenToUse = selfHosted ? undefined : accessToken;
-
-    const searchQueries = queries && Array.isArray(queries) && queries.length > 0
-      ? queries.slice(0, 12)
-      : THREAT_QUERIES;
+    const customQueries = queries.slice(0, 3); // cap at 3 to limit wait time
     const startDate = getStartDate();
-
-    const searchResultsArrays = await Promise.all(
-      searchQueries.map((query: string) =>
-        searchEvents(query, { maxResults: 20, accessToken: tokenToUse, startDate })
-      )
-    );
-
-    const requiresReauth = searchResultsArrays.some((r) => r.requiresReauth);
-    if (requiresReauth) {
-      return NextResponse.json(
-        { error: "auth_error", message: "Session expired. Please sign in again.", requiresReauth: true },
-        { status: 401 }
-      );
-    }
-
-    const requiresCredits = searchResultsArrays.some((r) => r.requiresCredits);
-    if (requiresCredits) {
-      return NextResponse.json(
-        { error: "Insufficient credits", message: "Please top up credits" },
-        { status: 402 }
-      );
-    }
-
-    const allResults = searchResultsArrays.flatMap((r) => r.results);
-    const sortedEvents = await processSearchResults(allResults);
+    const allResults = await fetchQueriesSequentially(customQueries, {
+      maxResults: 20,
+      accessToken: tokenToUse || undefined,
+      startDate,
+    });
+    const translatedResults = await translateNonEnglish(allResults);
+    const sortedEvents = await processSearchResults(translatedResults);
 
     return NextResponse.json({
       events: sortedEvents,

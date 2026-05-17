@@ -1,7 +1,6 @@
 import type { GeoLocation } from "@/types";
 import OpenAI from "openai";
 
-const MAPBOX_TOKEN = process.env.NEXT_PUBLIC_MAPBOX_TOKEN;
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 
 // Use the cheapest model available - gpt-4.1-nano at $0.02/1M input, $0.15/1M output
@@ -454,16 +453,11 @@ export async function geocodeLocation(
     }
   }
 
-  // Fall back to Mapbox geocoding
-  if (!MAPBOX_TOKEN) {
-    console.warn("Mapbox token not available for geocoding");
-    geocodeCache.set(placeName, null);
-    return null;
-  }
-
+  // Fall back to Nominatim geocoding (OpenStreetMap) — free, no key required
   try {
     const response = await fetch(
-      `https://api.mapbox.com/geocoding/v5/mapbox.places/${encodeURIComponent(placeName)}.json?access_token=${MAPBOX_TOKEN}&limit=1&types=place,region,country`
+      `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(placeName)}&format=json&limit=1&accept-language=en`,
+      { headers: { "User-Agent": "GlobalThreatMap/2.0" } }
     );
 
     if (!response.ok) {
@@ -472,31 +466,16 @@ export async function geocodeLocation(
 
     const data = await response.json();
 
-    if (data.features && data.features.length > 0) {
-      const feature = data.features[0];
-      const [longitude, latitude] = feature.center;
-
-      let country: string | undefined;
-      if (feature.context) {
-        const countryContext = feature.context.find((c: { id: string }) =>
-          c.id.startsWith("country")
-        );
-        if (countryContext) {
-          country = countryContext.text;
-        }
-      }
-
-      // If the feature itself is a country
-      if (!country && feature.place_type?.includes("country")) {
-        country = feature.text;
-      }
+    if (data && data.length > 0) {
+      const item = data[0];
+      const latitude = parseFloat(item.lat);
+      const longitude = parseFloat(item.lon);
 
       const result: GeoLocation = {
         latitude,
         longitude,
-        placeName: feature.text || placeName,
-        country,
-        region: feature.region,
+        placeName: item.display_name?.split(",")[0] || placeName,
+        country: item.display_name?.split(",").at(-1)?.trim(),
       };
       geocodeCache.set(placeName, result);
       return result;

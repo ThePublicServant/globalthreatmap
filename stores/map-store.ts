@@ -67,6 +67,20 @@ export interface FireDetectionMarker {
   region: string;
 }
 
+export interface NavalVesselMarker {
+  mmsi: string;
+  name: string;
+  latitude: number;
+  longitude: number;
+  heading: number;
+  speed: number;
+  course: number;
+  shipType: number;
+  shipTypeName: string;
+  status: number;
+  region: string;
+}
+
 interface MapState {
   viewport: MapViewport;
   showHeatmap: boolean;
@@ -85,12 +99,17 @@ interface MapState {
   showMilitaryFlights: boolean;
   militaryFlights: MilitaryFlightMarker[];
   militaryFlightsLoading: boolean;
+  flightFilter: "all" | "confirmed";
   showEarthquakes: boolean;
   earthquakes: EarthquakeMarker[];
   earthquakesLoading: boolean;
   showNuclearFacilities: boolean;
   nuclearFacilities: NuclearFacilityMarker[];
   nuclearFacilitiesLoading: boolean;
+  showNavalVessels: boolean;
+  navalVessels: NavalVesselMarker[];
+  navalVesselsLoading: boolean;
+  vesselFilter: "all" | "warships";
 
   setViewport: (viewport: Partial<MapViewport>) => void;
   flyTo: (longitude: number, latitude: number, zoom?: number) => void;
@@ -104,12 +123,17 @@ interface MapState {
   toggleMilitaryFlights: () => void;
   setMilitaryFlights: (flights: MilitaryFlightMarker[]) => void;
   setMilitaryFlightsLoading: (loading: boolean) => void;
+  setFlightFilter: (filter: "all" | "confirmed") => void;
   toggleEarthquakes: () => void;
   setEarthquakes: (quakes: EarthquakeMarker[]) => void;
   setEarthquakesLoading: (loading: boolean) => void;
   toggleNuclearFacilities: () => void;
   setNuclearFacilities: (facilities: NuclearFacilityMarker[]) => void;
   setNuclearFacilitiesLoading: (loading: boolean) => void;
+  toggleNavalVessels: () => void;
+  setNavalVessels: (vessels: NavalVesselMarker[]) => void;
+  setNavalVesselsLoading: (loading: boolean) => void;
+  setVesselFilter: (filter: "all" | "warships") => void;
   startDrawingWatchbox: () => void;
   stopDrawingWatchbox: () => void;
   setActiveWatchbox: (id: string | null) => void;
@@ -147,12 +171,17 @@ export const useMapStore = create<MapState>((set) => ({
   showMilitaryFlights: true,
   militaryFlights: [],
   militaryFlightsLoading: false,
+  flightFilter: "all",
   showEarthquakes: true,
   earthquakes: [],
   earthquakesLoading: false,
   showNuclearFacilities: true,
   nuclearFacilities: [],
   nuclearFacilitiesLoading: false,
+  showNavalVessels: true,
+  navalVessels: [],
+  navalVesselsLoading: false,
+  vesselFilter: "all",
 
   setViewport: (viewport) =>
     set((state) => ({
@@ -207,6 +236,8 @@ export const useMapStore = create<MapState>((set) => ({
 
   setMilitaryFlightsLoading: (loading) => set({ militaryFlightsLoading: loading }),
 
+  setFlightFilter: (filter) => set({ flightFilter: filter }),
+
   toggleEarthquakes: () =>
     set((state) => ({
       showEarthquakes: !state.showEarthquakes,
@@ -224,6 +255,17 @@ export const useMapStore = create<MapState>((set) => ({
   setNuclearFacilities: (facilities) => set({ nuclearFacilities: facilities }),
 
   setNuclearFacilitiesLoading: (loading) => set({ nuclearFacilitiesLoading: loading }),
+
+  toggleNavalVessels: () =>
+    set((state) => ({
+      showNavalVessels: !state.showNavalVessels,
+    })),
+
+  setNavalVessels: (vessels) => set({ navalVessels: vessels }),
+
+  setNavalVesselsLoading: (loading) => set({ navalVesselsLoading: loading }),
+
+  setVesselFilter: (filter) => set({ vesselFilter: filter }),
 
   startDrawingWatchbox: () => set({ isDrawingWatchbox: true }),
 

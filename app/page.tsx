@@ -39,6 +39,15 @@ export default function Home() {
           <ThreatMap />
           <TimelineScrubber />
           <MapControls />
+          {/* LIVE data indicator */}
+          <div className="pointer-events-none absolute left-1/2 top-3 z-20 -translate-x-1/2 flex items-center gap-2 rounded-full border border-red-500/30 bg-black/65 px-4 py-1.5 backdrop-blur-sm">
+            <span className="relative flex h-2 w-2">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-red-500 opacity-75" />
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-red-500" />
+            </span>
+            <span className="font-mono text-xs font-bold tracking-[0.2em] text-red-400">LIVE</span>
+            <span className="border-l border-zinc-700 pl-2 font-mono text-[10px] text-zinc-500">ADS-B · AIS · GDELT</span>
+          </div>
         </div>
         <Sidebar />
       </div>

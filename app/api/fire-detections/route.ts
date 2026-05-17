@@ -77,10 +77,8 @@ async function fetchRegionFires(region: { name: string; bbox: string }): Promise
 
 export async function GET() {
   if (!FIRMS_API_KEY) {
-    return NextResponse.json(
-      { error: "NASA FIRMS API key not configured" },
-      { status: 500 }
-    );
+    // No key configured — return empty rather than error so the layer just shows nothing
+    return NextResponse.json({ fires: [], count: 0, timestamp: new Date().toISOString() });
   }
 
   try {
